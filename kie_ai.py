@@ -4,10 +4,12 @@ import json
 import logging
 import mimetypes
 import time
+from io import BytesIO
 from pathlib import Path
 from typing import Optional
 
 import aiohttp
+from PIL import Image
 from config import settings
 
 
@@ -18,7 +20,7 @@ API_CREATE = "https://api.kie.ai/api/v1/jobs/createTask"
 API_STATUS = "https://api.kie.ai/api/v1/jobs/recordInfo"
 API_CREDIT = "https://api.kie.ai/api/v1/chat/credit"
 
-PROXY = settings.proxy_ai_url
+PROXY = settings.proxy_ai_url or None
 BASE_DIR = Path(settings.media_dir)
 
 
@@ -130,13 +132,21 @@ class ContentPolicyError(Exception):
     pass
 
 
+def _save_result(path: Path, data: bytes) -> None:
+    # Nano Banana 3 can return PNG even for the same resolution and aspect ratio.
+    if data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) > 9_500_000:
+        with Image.open(BytesIO(data)) as image:
+            image.convert("RGB").save(path, format="JPEG", quality=94, subsampling=0)
+    else:
+        path.write_bytes(data)
+
+
 async def create_task(
     image_urls: list[str],
     prompt: str,
     api_key: str,
     aspect_ratio: str = "1:1",
-    resolution: str = "1K",
-    output_format: str = "jpg",
+    resolution: str = "2K",
 ) -> str:
     s = get_http_session()
     async with s.post(
@@ -144,13 +154,12 @@ async def create_task(
         proxy=PROXY,
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
         json={
-            "model": "nano-banana-2",
+            "model": "nano-banana-3",
             "input": {
                 "prompt": prompt,
                 "image_input": image_urls,
                 "aspect_ratio": aspect_ratio,
                 "resolution": resolution,
-                "output_format": output_format,
             },
         },
     ) as resp:
@@ -235,8 +244,7 @@ async def generate_for_user(
     boot_file_path: Optional[str | Path] = None,
     prompt: str = "",
     aspect_ratio: str = "1:1",
-    resolution: str = "1K",
-    output_format: str = "jpg",
+    resolution: str = "2K",
 ) -> Path:
     from database import get_user_by_tg_id
 
@@ -277,7 +285,7 @@ async def generate_for_user(
     )
 
     image_urls = await upload_files(items, api_key=api_key)
-    task_id = await create_task(image_urls, prompt, api_key, aspect_ratio, resolution, output_format)
+    task_id = await create_task(image_urls, prompt, api_key, aspect_ratio, resolution)
     result_urls = await poll_until_done(task_id, api_key=api_key)
 
     output_dir = user_dir / "results"
@@ -287,7 +295,7 @@ async def generate_for_user(
     s = get_http_session()
     async with s.get(result_urls[0], proxy=PROXY) as resp:
         resp.raise_for_status()
-        out_path.write_bytes(await resp.read())
+        await asyncio.to_thread(_save_result, out_path, await resp.read())
 
     logger.info("Generation %s saved to %s", generation_id, out_path)
     return out_path

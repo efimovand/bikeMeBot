@@ -19,7 +19,7 @@ async def main():
     if reset_count:
         logging.info("Reset %d pending generation(s) to failed on startup", reset_count)
 
-    session = AiohttpSession(proxy=settings.proxy_tg_url, timeout=120)
+    session = AiohttpSession(proxy=settings.proxy_tg_url or None, timeout=120)
     bot = Bot(token=settings.bot_token, session=session)
 
     dp = Dispatcher(storage=MemoryStorage())
