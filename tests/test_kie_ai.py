@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # Import the bot client without a production .env or a live Telegram connection.
-with patch.dict(os.environ, DATABASE_URL="test", DATABASE_URL_SYNC="test",
+with patch.dict(os.environ, DATABASE_URL="postgresql+asyncpg://localhost/test", DATABASE_URL_SYNC="test",
                 BOT_TOKEN="dummy", PROXY_AI_URL="", PROXY_TG_URL=""):
     import kie_ai
 

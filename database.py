@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from config import settings
 from sqlalchemy import func, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import selectinload
@@ -32,8 +33,8 @@ logger = logging.getLogger(__name__)
 engine = create_async_engine(
     settings.database_url,
     echo=False,
-    pool_size=20,
-    max_overflow=20,
+    pool_size=3,
+    max_overflow=4,
     pool_pre_ping=True,     # валидировать соединение перед использованием
     pool_recycle=3600,      # рециклировать коннекты старше часа
 )
@@ -95,19 +96,40 @@ async def get_user_minimal(tg_id: int) -> User | None:
         return result.scalar_one_or_none()
 
 
-async def get_or_create_user(tg_id: int, name: str | None = None) -> tuple[User, bool]:
+STARTING_BALANCE = 3
+SIGNUP_BONUS = 7
+SIGNUP_TOTAL = STARTING_BALANCE + SIGNUP_BONUS
+
+
+async def get_or_create_user(
+    tg_id: int, name: str | None = None
+) -> tuple[User, bool]:
+    # Telegram may deliver a second /start before the first transaction commits.
     async with get_session() as session:
+        created = await session.scalar(
+            insert(User)
+            .values(tg_id=tg_id, name=name, balance=SIGNUP_TOTAL, signup_step="policy")
+            .on_conflict_do_nothing(index_elements=[User.tg_id])
+            .returning(User)
+        )
+        if created is not None:
+            return created, True
         result = await session.execute(
             select(User).where(User.tg_id == tg_id).options(*_USER_OPTIONS)
         )
-        user = result.scalar_one_or_none()
-        if user is not None:
-            return user, False
+        return result.scalar_one(), False
 
-        user = User(tg_id=tg_id, name=name, balance=3)
-        session.add(user)
-        await session.flush()
-        return user, True
+
+async def advance_signup(tg_id: int, expected: str, next_step: str) -> bool:
+    """Only one callback may advance a given step, even after a bot restart."""
+    async with get_session() as session:
+        changed_id = await session.scalar(
+            update(User)
+            .where(User.tg_id == tg_id, User.signup_step == expected)
+            .values(signup_step=next_step)
+            .returning(User.id)
+        )
+        return changed_id is not None
 
 
 async def update_user_bike_file(tg_id: int, bike_file_id: int) -> None:

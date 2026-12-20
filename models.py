@@ -307,6 +307,8 @@ class User(Base):
     language: Mapped[str] = mapped_column(String(10), default="ru", server_default="ru")
     city: Mapped[str | None] = mapped_column(String(100), nullable=True)
     balance: Mapped[int] = mapped_column(Integer, default=0)
+    # Existing users have already completed onboarding.
+    signup_step: Mapped[str] = mapped_column(String(12), server_default="done")
     spent_stars: Mapped[int] = mapped_column(Integer, default=0)
 
     bike_file_id: Mapped[int | None] = mapped_column(ForeignKey("bike_file.id"), nullable=True)

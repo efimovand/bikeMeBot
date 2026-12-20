@@ -1,10 +1,14 @@
+import asyncio
+import logging
+
 from aiogram import F, Router
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message, FSInputFile, InputMediaPhoto, LinkPreviewOptions
 
 import database as db
-from config import load_invited_users, settings, is_admin
+from config import settings, is_admin
 from keyboards import (
     BikeBrandCallback,
     HelmetBrandCallback,
@@ -23,8 +27,6 @@ from utils import config_text, _config_msg_ids
 router = Router()
 EXAMPLES_RESULTS_DIR = Path(settings.media_dir) / "examples" / "results"
 
-INVITED_BONUS = 50
-_bonus_pending: set[int] = set()
 
 
 async def send_main_menu(message_or_query, user, state: FSMContext):
@@ -64,30 +66,43 @@ async def send_main_menu(message_or_query, user, state: FSMContext):
         await message_or_query.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
         _config_msg_ids[tg_id] = message_or_query.message.message_id
 
-    if tg_id in _bonus_pending:
-        _bonus_pending.discard(tg_id)
-        await answer_target.answer(
-            f"🎉 Вы в списке приглашённых пользователей.\n"
-            f"На баланс начислено ⭐️ <b>{INVITED_BONUS}</b> генераций.\n"
-            f"Приятного использования!",
-            parse_mode="HTML",
-        )
+    if user.signup_step == "notice" and await db.advance_signup(tg_id, "notice", "done"):
+        try:
+            await answer_target.answer(
+                f"🎉 Вы в списке приглашённых пользователей.\n"
+                f"На баланс начислено ⭐️ <b>{db.SIGNUP_TOTAL}</b> генераций.\n"
+                f"Приятного использования!",
+                parse_mode="HTML",
+            )
+        except TelegramAPIError:
+            await db.advance_signup(tg_id, "done", "notice")
+            raise
+
+
+_starting: dict[int, asyncio.Event] = {}
 
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
-    user, created = await db.get_or_create_user(
+    tg_id = message.from_user.id
+    if tg_id in _starting:
+        return
+    _starting[tg_id] = asyncio.Event()
+    try:
+        await _start_once(message, state)
+    finally:
+        _starting.pop(tg_id).set()
+
+
+async def _start_once(message: Message, state: FSMContext):
+    user, _ = await db.get_or_create_user(
         tg_id=message.from_user.id,
         name=message.from_user.full_name,
     )
 
-    if not created:
+    if user.signup_step != "policy":
         await send_main_menu(message, user, state)
         return
-
-    if message.from_user.id in load_invited_users():
-        await db.add_balance(message.from_user.id, INVITED_BONUS)
-        _bonus_pending.add(message.from_user.id)
 
     await state.set_state(OnboardingStates.waiting_policy)
     await message.answer(
@@ -107,11 +122,30 @@ async def cmd_start(message: Message, state: FSMContext):
     )
 
 
-@router.callback_query(PolicyCallback.filter(F.action == "agree"), OnboardingStates.waiting_policy)
+@router.callback_query(PolicyCallback.filter(F.action == "agree"))
 async def policy_agreed(query: CallbackQuery, state: FSMContext):
-    await query.answer()
-    await query.message.edit_reply_markup(reply_markup=None)
+    try:
+        await query.answer()
+    except TelegramBadRequest:
+        # The callback can expire while Telegram is waiting for a slow server.
+        pass
+    tg_id = query.from_user.id
+    while tg_id in _starting:
+        await _starting[tg_id].wait()
+    _starting[tg_id] = asyncio.Event()
+    try:
+        if not await db.advance_signup(tg_id, "policy", "notice"):
+            return
+        try:
+            await query.message.edit_reply_markup(reply_markup=None)
+        except TelegramBadRequest:
+            pass
+        await _show_bikes(query, state)
+    finally:
+        _starting.pop(tg_id).set()
 
+
+async def _show_bikes(query: CallbackQuery, state: FSMContext):
     media_group = [
         InputMediaPhoto(
             media=FSInputFile(EXAMPLES_RESULTS_DIR / f"{i}.jpg"),
@@ -120,7 +154,11 @@ async def policy_agreed(query: CallbackQuery, state: FSMContext):
         )
         for i in range(1, 10)
     ]
-    await query.message.answer_media_group(media=media_group)
+    try:
+        await query.message.answer_media_group(media=media_group)
+    except TelegramAPIError:
+        # The catalog is still usable if Telegram cannot deliver the examples.
+        logging.getLogger(__name__).warning("Could not deliver example photos")
 
     brands = await db.get_bike_brands()
     await state.update_data(onboarding=True)
