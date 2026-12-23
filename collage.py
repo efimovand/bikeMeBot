@@ -37,7 +37,7 @@ TEXT_ACCENT = (232, 102, 10)        # оранжевый акцент
 
 # Размеры карточек
 CARD_SIZE = 400
-BIKE_SILHOUETTE_SCALE = 0.85
+BIKE_SILHOUETTE_SCALE = 0.75
 GAP = 16
 PADDING = 36
 PLATE_H = 84
