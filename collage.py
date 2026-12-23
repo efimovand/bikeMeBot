@@ -16,7 +16,7 @@ from pathlib import Path
 from io import BytesIO
 from typing import NamedTuple
 import requests
-from PIL import Image, ImageDraw, ImageFont, ImageChops
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
 import database as db
 
 
@@ -34,9 +34,6 @@ CARD_BORDER = (52, 66, 82)
 TEXT_PRIMARY = (245, 248, 250)
 TEXT_SECONDARY = (130, 145, 160)
 TEXT_ACCENT = (232, 102, 10)        # оранжевый акцент
-
-# Цвет фона силуэтов байков (нужен для корректного crop)
-BIKE_RAW_BG = (15, 25, 35)
 
 # Размеры карточек
 CARD_SIZE = 400
@@ -159,34 +156,21 @@ def _truncate(draw, text, font, max_w):
     return text.rstrip() + "..."
 
 
-def _crop_to_content(img: Image.Image, bg_color=BIKE_RAW_BG, margin: int = 20) -> Image.Image:
-    bg = Image.new("RGB", img.size, bg_color)
-    diff = ImageChops.difference(img.convert("RGB"), bg)
-    bbox = diff.convert("L").getbbox()
-    if bbox is None:
-        return img
-    x1, y1, x2, y2 = bbox
-    x1 = max(0, x1 - margin)
-    y1 = max(0, y1 - margin)
-    x2 = min(img.width, x2 + margin)
-    y2 = min(img.height, y2 + margin)
-    return img.crop((x1, y1, x2, y2))
-
-
-def _bike_silhouette_to_rgba(img: Image.Image, bg_color=BIKE_RAW_BG, threshold: int = 10) -> Image.Image:
-    """Делает фон силуэта байка прозрачным, чтобы он лёг на CARD_BG без видимой 'рамки'."""
-    rgb = img.convert("RGB")
-    bg = Image.new("RGB", rgb.size, bg_color)
-    diff = ImageChops.difference(rgb, bg).convert("L")
-    mask = diff.point(lambda p: 255 if p > threshold else 0)
-    rgba = rgb.convert("RGBA")
-    rgba.putalpha(mask)
-    return rgba
+def _bike_silhouette_to_rgba(img: Image.Image) -> Image.Image:
+    """Recover coverage from JPEG luma before scaling, without chroma fringes."""
+    luma = img.convert("L").filter(ImageFilter.GaussianBlur(1))
+    mask = luma.point(lambda v: max(0, min(255, (v - 62) * 8)))
+    bbox = mask.getbbox()
+    if not bbox:
+        raise ValueError("Empty bike silhouette")
+    mask = mask.crop(bbox)
+    silhouette = Image.new("RGBA", mask.size, TEXT_ACCENT)
+    silhouette.putalpha(mask)
+    return silhouette
 
 
 def _fit_on(img: Image.Image, w: int, h: int, bg: tuple, crop: bool = False) -> Image.Image:
     if crop:
-        img = _crop_to_content(img)
         img = _bike_silhouette_to_rgba(img)  # bg → прозрачный, чтобы слиться с CARD_BG
     ratio = min(w / img.width, h / img.height) * 0.85
     nw, nh = int(img.width * ratio), int(img.height * ratio)
@@ -342,7 +326,7 @@ def _build_collage(
         card_img = _draw_card(item.label_top, item.label_bottom, item.photo_path, dark_bg=dark_bg)
         canvas.paste(card_img, (x, y), card_img)
 
-    canvas.save(out_path, "JPEG", quality=95, optimize=True)
+    canvas.save(out_path, "JPEG", quality=95, optimize=True, **({"subsampling": 0} if dark_bg else {}))
     return out_path
 
 
