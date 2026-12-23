@@ -1,8 +1,6 @@
 import asyncio
-import html
 import logging
 from pathlib import Path
-import aiohttp
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile, Message
@@ -23,14 +21,7 @@ router = Router()
 BASE = Path(settings.media_dir)
 TEST_MEDIA_BASE = Path(__file__).resolve().parent.parent / "media"  # TODO: убрать после тестов
 
-ESTIMATED_SECONDS = 180
-LOADER_INTERVAL = 6
-BAR_LENGTH = 10
-
-# Транзиентные сетевые ошибки (таймаут соединения к kie.ai и т.п.) ретраим
-# молча, без списания и без сообщений юзеру. Лоадер при этом продолжает крутиться.
-MAX_TRANSIENT_RETRIES = 2
-TRANSIENT_RETRY_DELAY = 3  # секунд между попытками
+LOADER_INTERVAL = 8
 
 _active_generations: set[int] = set()
 
@@ -64,34 +55,21 @@ def split_into_chunks(paths: list[str], limit: int = 259) -> list[list[str]]:
     return chunks
 
 
-async def _run_loader(message, stop_event: asyncio.Event):
-    start = asyncio.get_event_loop().time()
-    stages = [
-        "Загружаем фото...",
-        "Анализируем образ...",
-        "Подбираем ракурс...",
-        "Рисуем детали...",
-        "Финальные штрихи...",
-    ]
+async def _run_loader(message, stop_event: asyncio.Event, get_stage):
+    loop = asyncio.get_running_loop()
+    start = loop.time()
     while not stop_event.is_set():
         await asyncio.sleep(LOADER_INTERVAL)
         if stop_event.is_set():
-            break
-        elapsed = asyncio.get_event_loop().time() - start
-        progress = min(elapsed / ESTIMATED_SECONDS, 0.95)
-        filled = round(progress * BAR_LENGTH)
-        bar = "█" * filled + "░" * (BAR_LENGTH - filled)
-        percent = int(progress * 100)
-        stage = stages[min(int(progress * len(stages)), len(stages) - 1)]
+            return
+        elapsed = int(loop.time() - start)
         try:
             await message.edit_text(
-                f"⏳ <b>Генерация началась!</b>\n\n"
-                f"[{bar}] {percent}%\n"
-                f"<i>{stage}</i>",
-                parse_mode="HTML",
+                f"⏳ <b>{get_stage()}…</b>\nПрошло {elapsed // 60}:{elapsed % 60:02}",
+                parse_mode="HTML", request_timeout=5,
             )
-        except Exception:
-            break
+        except Exception as exc:
+            logger.warning("Progress edit failed: %s", type(exc).__name__)
 
 
 def _admin_generation_summary(user, tg_id: int, is_new: bool) -> str:
@@ -175,6 +153,8 @@ async def run_generation(message_or_query, tg_id: int):
     # Всё после add — под try/finally: если что-то упадёт до начала генерации
     # (make_final_prompt, отправка сообщения), юзер не должен остаться
     # заблокированным в _active_generations до рестарта бота.
+    if tg_id in _active_generations:
+        return
     _active_generations.add(tg_id)
     try:
         if isinstance(message_or_query, Message):
@@ -213,21 +193,21 @@ async def run_generation(message_or_query, tg_id: int):
             await db.decrement_balance(tg_id)
 
         else:
-            waiting_msg = await target.answer(
-                "⏳ <b>Генерация началась!</b>\n\n"
-                f"[{'░' * BAR_LENGTH}] 0%\n"
-                "<i>Загружаем фото...</i>",
-                parse_mode="HTML",
-            )
+            stage = "Загружаем фотографии"
 
+            def set_stage(value):
+                nonlocal stage
+                stage = value
+
+            waiting_msg = await target.answer(f"⏳ {stage}…")
             stop_event = asyncio.Event()
-            loader_task = asyncio.create_task(_run_loader(waiting_msg, stop_event))
-            waiting_msg_alive = True
+            loader_task = asyncio.create_task(_run_loader(waiting_msg, stop_event, lambda: stage))
             is_new_user = await db.count_generations_for_user(user.id) == 0
-            transient_retries = 0
+
 
             try:
                 while True:
+                    set_stage("Загружаем фотографии")
                     account = await db.get_active_account()
                     if account is None:
                         stop_event.set()
@@ -266,21 +246,24 @@ async def run_generation(message_or_query, tg_id: int):
                             glove_file_path=BASE / user.glove_file.file if user.glove_file else None,
                             boot_file_path=BASE / user.boot_file.file if user.boot_file else None,
                             prompt=prompt,
+                            on_stage=set_stage,
                         )
 
-                        stop_event.set()
-                        loader_task.cancel()
-                        await db.update_generation_status(generation.id, "success")
-
-                        await db.decrement_balance(tg_id)
-
-                        await waiting_msg.delete()
-                        waiting_msg_alive = False
+                        set_stage("Отправляем фото в Telegram")
                         await target.answer_photo(
                             FSInputFile(result_path),
                             caption="🏍 Готово!",
                             reply_markup=generate_again_keyboard(),
+                            request_timeout=60,
                         )
+                        stop_event.set()
+                        loader_task.cancel()
+                        await db.update_generation_status(generation.id, "success")
+                        await db.decrement_balance(tg_id)
+                        try:
+                            await waiting_msg.delete(request_timeout=4)
+                        except Exception:
+                            logger.warning("Could not remove progress message")
                         try:
                             await notify_admins(
                                 target.bot,
@@ -302,71 +285,25 @@ async def run_generation(message_or_query, tg_id: int):
                         await waiting_msg.edit_text("❌ Изображение не прошло проверку контента.")
                         return
 
-                    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-                        # Транзиентная сетевая ошибка (таймаут соединения к kie.ai и т.п.).
-                        # Молча ретраим без списания: юзеру ничего не пишем, лоадер крутится дальше.
-                        await db.update_generation_status(generation.id, "failed")
-                        transient_retries += 1
-                        logger.warning(
-                            "Transient network error on generation #%s (attempt %d/%d) for tg_id=%s: %s",
-                            generation.id, transient_retries, MAX_TRANSIENT_RETRIES, tg_id, e,
-                        )
-                        if transient_retries <= MAX_TRANSIENT_RETRIES:
-                            await asyncio.sleep(TRANSIENT_RETRY_DELAY)
-                            continue
-                        # Ретраи исчерпаны — ведём себя как при обычной ошибке.
-                        stop_event.set()
-                        loader_task.cancel()
-                        try:
-                            await notify_admins(
-                                target.bot,
-                                f"🚨 Генерация #{generation.id} не удалась после "
-                                f"{MAX_TRANSIENT_RETRIES} сетевых ретраев, "
-                                f"пользователь <code>{tg_id}</code>:\n"
-                                f"<pre>{html.escape(str(e)[:1500])}</pre>",
-                            )
-                        except Exception:
-                            pass
-                        error_text = (
-                            "❌ Не получилось сгенерировать изображение. "
-                            "Попробуйте ещё раз чуть позже — генерация не списана."
-                        )
-                        try:
-                            if waiting_msg_alive:
-                                await waiting_msg.edit_text(error_text)
-                            else:
-                                await target.answer(error_text)
-                        except Exception:
-                            pass
-                        return
-
                     except Exception as e:
                         stop_event.set()
                         loader_task.cancel()
                         await db.update_generation_status(generation.id, "failed")
-                        # Детали ошибки — админам, юзеру — нейтральный текст
-                        # (в исключении бывают сырые ответы API и URL-ы).
+                        error_text = "❌ Примерка не завершилась. Попытка не списана. Попробуйте ещё раз."
+                        try:
+                            await waiting_msg.edit_text(error_text)
+                        except Exception:
+                            await target.answer(error_text)
+                        logger.error("Generation #%s failed: %s", generation.id, type(e).__name__)
                         try:
                             await notify_admins(
                                 target.bot,
                                 f"🚨 Ошибка генерации #{generation.id}, "
-                                f"пользователь <code>{tg_id}</code>:\n"
-                                f"<pre>{html.escape(str(e)[:1500])}</pre>",
+                                f"пользователь <code>{tg_id}</code> — {type(e).__name__}, {stage}.",
                             )
                         except Exception:
                             pass
-                        error_text = (
-                            "❌ Не получилось сгенерировать изображение. "
-                            "Попробуйте ещё раз чуть позже — генерация не списана."
-                        )
-                        try:
-                            if waiting_msg_alive:
-                                await waiting_msg.edit_text(error_text)
-                            else:
-                                await target.answer(error_text)
-                        except Exception:
-                            pass
-                        raise
+                        return
             finally:
                 # Страховка: лоадер не должен пережить генерацию,
                 # даже если исключение прилетело вне внутреннего try

@@ -106,7 +106,7 @@ async def upload_file(
         if not data.get("success") or data.get("code") != 200:
             raise RuntimeError(f"Upload failed [{upload_name}]: {data}")
         url = data["data"]["downloadUrl"]
-        logger.info("Uploaded '%s' → %s", upload_name, url)
+        logger.info("KIE upload complete")
         return url
 
 
@@ -179,26 +179,49 @@ async def _prefetch_one(relative: Path) -> None:
             token = account.token if account else None
             if not token:
                 return
-            await asyncio.wait_for(upload_catalog(get_http_session(), path, token), 12)
+            async with _upload_slots.setdefault(loop, asyncio.Semaphore(2)):
+                await asyncio.wait_for(upload_catalog(get_http_session(), path, token), 12)
     except Exception as exc:
         # A miss is safe: upload_catalog retries normally when generating.
         logger.warning("Catalog prefetch skipped: %s", type(exc).__name__)
 
 
-async def upload_files(
-    items: list[...],
-    api_key: str,
-) -> list[str]:
-    s = get_http_session()
-    tasks = []
-    for index, item in enumerate(items):
+_upload_slots = WeakValueDictionary()
+UPLOAD_TIMEOUT = 15
+
+
+async def upload_files(items, api_key: str) -> list[str]:
+    session = get_http_session()
+    slots = _upload_slots.setdefault(asyncio.get_running_loop(), asyncio.Semaphore(2))
+
+    async def transfer(index, item):
         path, name = item if isinstance(item, tuple) else (item, None)
-        # Only the bike and gear references are reusable. Slots 1–3 are personal.
-        if isinstance(item, tuple) and name is None and (index == 0 or index >= 4):
-            tasks.append(upload_catalog(s, path, api_key))
-        else:
-            tasks.append(upload_file(s, path, api_key, name))
-    return await asyncio.gather(*tasks)
+        catalog = isinstance(item, tuple) and name is None and (index == 0 or index >= 4)
+        for attempt in range(3):
+            try:
+                async with slots:
+                    request = (
+                        upload_catalog(session, path, api_key)
+                        if catalog else upload_file(session, path, api_key, name)
+                    )
+                    url = await asyncio.wait_for(request, timeout=UPLOAD_TIMEOUT)
+                    if not url:
+                        raise RuntimeError("Empty upload URL")
+                    return url
+            except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientError, RuntimeError, KeyError, ValueError) as exc:
+                logger.warning("KIE upload slot=%s attempt=%s error=%s", index, attempt + 1, type(exc).__name__)
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(2**attempt)
+
+    tasks = [asyncio.create_task(transfer(i, item)) for i, item in enumerate(items)]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 # ---------------------------------------------------------------------------
@@ -232,6 +255,7 @@ async def create_task(
     s = get_http_session()
     async with s.post(
         API_CREATE,
+        timeout=aiohttp.ClientTimeout(total=30, connect=8),
         proxy=PROXY,
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
         json={
@@ -273,13 +297,23 @@ async def poll_until_done(
     s = get_http_session()
     deadline = time.monotonic() + timeout
     while True:
-        async with s.get(
-            API_STATUS,
-            proxy=PROXY,
-            headers={"Authorization": f"Bearer {api_key}"},
-            params={"taskId": task_id},
-        ) as resp:
-            data = await resp.json()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("KIE status deadline exceeded")
+        try:
+            async with s.get(
+                API_STATUS, proxy=PROXY,
+                timeout=aiohttp.ClientTimeout(total=min(12, remaining), connect=6),
+                headers={"Authorization": f"Bearer {api_key}"},
+                params={"taskId": task_id},
+            ) as resp:
+                if resp.status >= 500 or resp.status == 429:
+                    resp.raise_for_status()
+                data = await resp.json()
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+            logger.warning("Retrying status GET: %s", type(exc).__name__)
+            await asyncio.sleep(interval)
+            continue
 
         state = (data.get("data") or {}).get("state", "unknown")
         logger.info("State: %s", state)
@@ -313,6 +347,24 @@ async def poll_until_done(
 # Основная функция генерации для бота
 # ---------------------------------------------------------------------------
 
+async def _download_result(url: str) -> bytes:
+    # Only retry this GET. The paid job has already succeeded.
+    timeout = aiohttp.ClientTimeout(total=90, connect=15, sock_read=20)
+    for attempt in range(3):
+        try:
+            async with get_http_session().get(url, proxy=PROXY, timeout=timeout) as resp:
+                resp.raise_for_status()
+                data = await resp.read()
+                if not data:
+                    raise aiohttp.ClientPayloadError("Empty result")
+                return data
+        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as exc:
+            logger.warning("KIE download attempt=%s error=%s", attempt + 1, type(exc).__name__)
+            if attempt == 2:
+                raise
+            await asyncio.sleep(2**attempt)
+
+
 async def generate_for_user(
     generation_id: int,
     tg_id: int,
@@ -326,6 +378,7 @@ async def generate_for_user(
     prompt: str = "",
     aspect_ratio: str = "1:1",
     resolution: str = "2K",
+    on_stage=None,
 ) -> Path:
     from database import get_user_by_tg_id
 
@@ -365,18 +418,22 @@ async def generate_for_user(
         generation_id, tg_id, len(items),
     )
 
-    image_urls = await upload_files(items, api_key=api_key)
+    image_urls = await asyncio.wait_for(upload_files(items, api_key=api_key), 65)
+    if on_stage:
+        on_stage("Отправляем задание")
     task_id = await create_task(image_urls, prompt, api_key, aspect_ratio, resolution)
+    if on_stage:
+        on_stage("Ожидаем результат примерки")
     result_urls = await poll_until_done(task_id, api_key=api_key)
 
     output_dir = user_dir / "results"
     output_dir.mkdir(parents=True, exist_ok=True)
     out_path = output_dir / f"result_{generation_id}.jpg"
 
-    s = get_http_session()
-    async with s.get(result_urls[0], proxy=PROXY) as resp:
-        resp.raise_for_status()
-        await asyncio.to_thread(_save_result, out_path, await resp.read())
+    if on_stage:
+        on_stage("Скачиваем готовое фото")
+    data = await _download_result(result_urls[0])
+    await asyncio.to_thread(_save_result, out_path, data)
 
     logger.info("Generation %s saved to %s", generation_id, out_path)
     return out_path

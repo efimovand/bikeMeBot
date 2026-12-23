@@ -73,3 +73,23 @@ class StartTests(unittest.IsolatedAsyncioTestCase):
                 await start.cmd_start(self.message, self.state)
             await start.cmd_start(self.message, self.state)
             self.assertEqual(run.await_count, 2)
+
+
+class RouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_switch_route_without_duplicate_send(self):
+        from aiogram.client.session.aiohttp import AiohttpSession
+        from aiogram.exceptions import TelegramNetworkError
+        from aiogram.methods import GetUpdates, SendMessage
+        from bot import BotSession
+        client = BotSession(backup="socks5://127.0.0.1:11111")
+        self.addAsyncCleanup(client.close)
+        for method, expected in [(GetUpdates(), 2), (SendMessage(chat_id=1, text="demo"), 1)]:
+            failure = TelegramNetworkError(method=method, message="test")
+            with patch.object(AiohttpSession, "make_request", AsyncMock(side_effect=[failure, []])) as send:
+                if expected == 2:
+                    self.assertEqual(await client.make_request(None, method), [])
+                else:
+                    with self.assertRaises(TelegramNetworkError):
+                        await client.make_request(None, method)
+                self.assertEqual(send.await_count, expected)
+                self.assertEqual(client.use_alternate, expected == 2)

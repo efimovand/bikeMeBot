@@ -66,3 +66,31 @@ class TestKieTask(unittest.IsolatedAsyncioTestCase):
             upload.assert_awaited_once()
             self.assertEqual(await kie_ai.upload_catalog(None, bike, "test"), "bike-url")
             upload.assert_awaited_once()
+
+    async def test_only_failed_slot_retries(self):
+        import asyncio
+        from collections import Counter
+        calls = Counter()
+        async def send(session, path, key, name):
+            calls[name] += 1
+            if name == "side" and calls[name] == 1:
+                raise asyncio.TimeoutError()
+            return name
+        names = ["front", "side", "body"]
+        with patch.object(kie_ai, "get_http_session"), patch.object(kie_ai, "upload_file", send), patch.object(
+            kie_ai.asyncio, "sleep", new_callable=AsyncMock
+        ):
+            self.assertEqual(await kie_ai.upload_files([(n, n) for n in names], "key"), names)
+            self.assertEqual(calls, {"front": 1, "side": 2, "body": 1})
+
+    async def test_poll_network_error_reuses_paid_task(self):
+        import asyncio
+        client = MagicMock()
+        response = client.get.return_value.__aenter__.return_value
+        response.status = 200
+        response.json = AsyncMock(side_effect=[asyncio.TimeoutError(), {"data": {
+            "state": "success", "resultJson": '{"resultUrls":["demo"]}'}}])
+        with patch.object(kie_ai, "get_http_session", return_value=client):
+            self.assertEqual(await kie_ai.poll_until_done("same", "dummy", interval=0), ["demo"])
+        self.assertEqual([c.kwargs["params"]["taskId"] for c in client.get.call_args_list], ["same", "same"])
+        client.post.assert_not_called()

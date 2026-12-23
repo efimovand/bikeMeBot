@@ -53,15 +53,16 @@ async def send_main_menu(message_or_query, user, state: FSMContext):
         answer_target = message_or_query.message
 
     if isinstance(message_or_query, Message):
-        old_msg_id = _config_msg_ids.pop(tg_id, None)
-        if old_msg_id:
+        sent = await message_or_query.answer(text, reply_markup=keyboard, parse_mode="HTML")
+        old_msg_id = _config_msg_ids.get(tg_id)
+        _config_msg_ids[tg_id] = sent.message_id
+        if old_msg_id and old_msg_id != sent.message_id:
             try:
-                await message_or_query.bot.delete_message(message_or_query.chat.id, old_msg_id)
+                await message_or_query.bot.delete_message(
+                    message_or_query.chat.id, old_msg_id, request_timeout=3,
+                )
             except Exception:
                 pass
-
-        sent = await message_or_query.answer(text, reply_markup=keyboard, parse_mode="HTML")
-        _config_msg_ids[tg_id] = sent.message_id
     else:
         await message_or_query.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
         _config_msg_ids[tg_id] = message_or_query.message.message_id

@@ -82,6 +82,7 @@ class Settings(BaseSettings):
 
     # Proxy
     proxy_tg_url: str  # TG
+    proxy_tg_backup_url: str = ""
     proxy_ai_url: str  # AI
 
 
