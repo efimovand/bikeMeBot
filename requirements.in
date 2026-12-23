@@ -9,3 +9,4 @@ Pillow
 numpy
 opencv-python-headless
 rembg[gpu]
+potracer==0.0.4

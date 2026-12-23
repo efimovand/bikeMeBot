@@ -1,9 +1,9 @@
 """
 Генерирует силуэты мотоциклов для каталога выбора байка.
-Результат: media/bikes/<brand_slug>/<model_slug>/<model_slug>_silhouette.jpg
+Результат: media/bikes/<brand_slug>/<model_slug>/<model_slug>_silhouette.jpg и .svg
 
 Запуск:
-    python make_silhouettes.py --single media/bikes/honda/goldwing/goldwing_beige.jpg media/test.jpg
+    python make_silhouettes.py --single media/bikes/honda/goldwing/goldwing_beige.jpg
     python make_silhouettes.py                   # все байки из БД
     python make_silhouettes.py --brand Honda     # только Honda
     python make_silhouettes.py --force           # пересоздать существующие
@@ -11,12 +11,11 @@
 
 import argparse
 import asyncio
-import cv2
 import sys
 from io import BytesIO
 from pathlib import Path
 
-import numpy as np
+from trace_silhouettes import trace
 from PIL import Image, ImageFilter
 
 
@@ -46,6 +45,8 @@ def make_silhouette(
     Убирает фон через rembg (нейросеть), заливает силуэт FILL_COLOR,
     помещает на карточку BG_COLOR и сохраняет в output_path.
     """
+    import cv2
+    import numpy as np
     from rembg import remove
 
     input_path  = Path(input_path)
@@ -101,13 +102,20 @@ def make_silhouette(
     y = (card_size[1] - sil.height) // 2
     canvas.paste(sil, (x, y), sil)
     canvas.save(output_path, "JPEG", quality=95)
+    trace(output_path)
 
     return output_path.resolve()
 
 
-# Путь к силуэту модели
-def silhouette_path_for_model(src_file: Path) -> Path:
-    return src_file.parent / f"{src_file.stem}_silhouette.jpg"
+def update_silhouette(src: Path, force: bool = False) -> Path:
+    """Preserve retouched JPEGs and refresh missing or stale vectors."""
+    dst = src.parent / f"{src.parent.name}_silhouette.jpg"
+    if dst.exists() and (not force or src == dst):
+        svg = dst.with_suffix(".svg")
+        if src == dst or not svg.exists() or svg.stat().st_mtime_ns < dst.stat().st_mtime_ns:
+            trace(dst)
+        return dst.resolve()
+    return make_silhouette(src, dst)
 
 
 # Batch из БД
@@ -129,8 +137,6 @@ async def run_batch(brand_filter: str | None, force: bool, media_dir: Path):
         print("Байки не найдены.")
         return
 
-    _get_session()
-
     ok = skip = fail = 0
 
     for bike in bikes:
@@ -141,16 +147,8 @@ async def run_batch(brand_filter: str | None, force: bool, media_dir: Path):
 
         src_relative = bike.files[0].file
         src = media_dir / src_relative
-        model_folder = src.parent
-        dst = model_folder / f"{model_folder.name}_silhouette.jpg"
-
-        if dst.exists() and not force:
-            print(f"  ⏭  {bike.brand} {bike.model} — уже существует, пропускаем")
-            skip += 1
-            continue
-
         try:
-            path = make_silhouette(src, dst)
+            path = update_silhouette(src, force)
             print(f"  ✅  {bike.brand} {bike.model} → {path}")
             ok += 1
         except FileNotFoundError as e:
@@ -160,7 +158,7 @@ async def run_batch(brand_filter: str | None, force: bool, media_dir: Path):
             print(f"  ❌  {bike.brand} {bike.model} — неожиданная ошибка: {e}")
             fail += 1
 
-    print(f"\nГотово: {ok} создано, {skip} пропущено, {fail} ошибок.")
+    print(f"\nГотово: {ok} обработано, {skip} пропущено, {fail} ошибок.")
 
 
 def main():
@@ -177,9 +175,8 @@ def main():
 
     if args.single:
         inp = Path(args.single)
-        dst = inp.parent / f"{inp.parent.name}_silhouette.jpg"
-        path = make_silhouette(inp, dst)
-        print(f"✅ Сохранено: {path}")
+        path = update_silhouette(inp, args.force)
+        print(f"✅ Готово: {path} и {path.with_suffix('.svg')}")
     else:
         media_dir = Path(args.media).resolve()
         asyncio.run(run_batch(args.brand, args.force, media_dir))

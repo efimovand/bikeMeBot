@@ -37,6 +37,7 @@ TEXT_ACCENT = (232, 102, 10)        # оранжевый акцент
 
 # Размеры карточек
 CARD_SIZE = 400
+BIKE_SILHOUETTE_SCALE = 0.85
 GAP = 16
 PADDING = 36
 PLATE_H = 84
@@ -172,7 +173,8 @@ def _bike_silhouette_to_rgba(img: Image.Image) -> Image.Image:
 def _fit_on(img: Image.Image, w: int, h: int, bg: tuple, crop: bool = False) -> Image.Image:
     if crop:
         img = _bike_silhouette_to_rgba(img)  # bg → прозрачный, чтобы слиться с CARD_BG
-    ratio = min(w / img.width, h / img.height) * 0.85
+    scale = BIKE_SILHOUETTE_SCALE if crop else 0.85
+    ratio = min(w / img.width, h / img.height) * scale
     nw, nh = int(img.width * ratio), int(img.height * ratio)
     img = img.resize((nw, nh), Image.LANCZOS)
 
