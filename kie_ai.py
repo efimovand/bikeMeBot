@@ -1,12 +1,16 @@
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import mimetypes
 import time
+from collections import OrderedDict
 from io import BytesIO
 from pathlib import Path
 from typing import Optional
+from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import aiohttp
 from PIL import Image
@@ -106,17 +110,94 @@ async def upload_file(
         return url
 
 
+# KIE temporary files live for 24 hours. Keep only URLs in this worker.
+CATALOG_TTL = 12 * 3600
+CATALOG_LIMIT = 512
+_catalog_urls: OrderedDict[tuple, tuple[float, str]] = OrderedDict()
+_catalog_locks: WeakValueDictionary[tuple, asyncio.Lock] = WeakValueDictionary()
+
+
+async def upload_catalog(session, path, api_key):
+    path = Path(path)
+    stat = path.stat()
+    key = (
+        hashlib.sha256(api_key.encode()).digest(),
+        path.resolve(),
+        stat.st_ino,
+        stat.st_size,
+        stat.st_mtime_ns,
+        stat.st_ctime_ns,
+    )
+    # Concurrent requests for the same product share the first successful upload.
+    async with _catalog_locks.setdefault(key, asyncio.Lock()):
+        now = time.monotonic()
+        entry = _catalog_urls.get(key)
+        if entry and entry[0] > now:
+            _catalog_urls.move_to_end(key)
+            return entry[1]
+        _catalog_urls.pop(key, None)
+        url = await upload_file(session, path, api_key, uuid4().hex + path.suffix)
+        if not url:
+            raise RuntimeError("Empty catalog upload URL")
+        _catalog_urls[key] = (now + CATALOG_TTL, url)
+        if len(_catalog_urls) > CATALOG_LIMIT:
+            _catalog_urls.popitem(last=False)
+        return url
+
+
+# Only resolved catalog selections can enter this queue. Never enqueue user photos.
+_PREFETCH_FOLDERS = {"bikes", "helmets", "jackets", "suits", "gloves", "boots"}
+_prefetch_tasks: dict[Path, asyncio.Task] = {}
+_prefetch_slots = WeakValueDictionary()
+
+
+def prefetch_catalog(file: str) -> None:
+    """Best-effort prefetch. Selection never waits for a network request."""
+    path = Path(file)
+    if (len(path.parts) != 4 or path.parts[0] not in _PREFETCH_FOLDERS
+            or ".." in path.parts or path.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}
+            or path.stem.endswith("_silhouette")):
+        return
+    if path in _prefetch_tasks or len(_prefetch_tasks) >= 24:
+        return
+    task = asyncio.create_task(_prefetch_one(path))
+    _prefetch_tasks[path] = task
+    task.add_done_callback(lambda _: _prefetch_tasks.pop(path, None))
+
+
+async def _prefetch_one(relative: Path) -> None:
+    loop = asyncio.get_running_loop()
+    serial = _prefetch_slots.setdefault(loop, asyncio.Semaphore(1))
+    try:
+        async with serial:
+            path = BASE_DIR / relative
+            if path.resolve() != BASE_DIR.resolve() / relative or not path.is_file():
+                return
+            from database import get_active_account
+
+            account = await get_active_account()
+            token = account.token if account else None
+            if not token:
+                return
+            await asyncio.wait_for(upload_catalog(get_http_session(), path, token), 12)
+    except Exception as exc:
+        # A miss is safe: upload_catalog retries normally when generating.
+        logger.warning("Catalog prefetch skipped: %s", type(exc).__name__)
+
+
 async def upload_files(
     items: list[...],
     api_key: str,
 ) -> list[str]:
     s = get_http_session()
-    tasks = [
-        upload_file(s, path, api_key, name)
-        for path, name in (
-            (i if isinstance(i, tuple) else (i, None)) for i in items
-        )
-    ]
+    tasks = []
+    for index, item in enumerate(items):
+        path, name = item if isinstance(item, tuple) else (item, None)
+        # Only the bike and gear references are reusable. Slots 1–3 are personal.
+        if isinstance(item, tuple) and name is None and (index == 0 or index >= 4):
+            tasks.append(upload_catalog(s, path, api_key))
+        else:
+            tasks.append(upload_file(s, path, api_key, name))
     return await asyncio.gather(*tasks)
 
 
@@ -186,7 +267,7 @@ POLL_TIMEOUT_SECONDS = 15 * 60
 async def poll_until_done(
     task_id: str,
     api_key: str,
-    interval: int = 10,
+    interval: int = 2,
     timeout: float = POLL_TIMEOUT_SECONDS,
 ) -> list[str]:
     s = get_http_session()

@@ -2,6 +2,7 @@ from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile
 import database as db
+from kie_ai import prefetch_catalog
 from config import is_admin
 from collage import get_or_build_brand_collage, get_or_build_color_collage
 from keyboards import (
@@ -152,6 +153,7 @@ async def on_jacket_color(query: CallbackQuery, callback_data: JacketColorCallba
 
     await query.answer()
     await db.update_user_jacket_file(query.from_user.id, jacket_file.id)
+    prefetch_catalog(jacket_file.file)
 
     data = await state.get_data()
     collage_msg_id = data.get("collage_msg_id")

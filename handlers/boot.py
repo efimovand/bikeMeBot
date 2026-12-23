@@ -3,6 +3,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile
 
 import database as db
+from kie_ai import prefetch_catalog
 from config import is_admin
 from collage import get_or_build_brand_collage, get_or_build_color_collage
 from keyboards import (
@@ -144,6 +145,7 @@ async def on_boot_color(query: CallbackQuery, callback_data: BootColorCallback, 
 
     await query.answer()
     await db.update_user_boot_file(query.from_user.id, boot_file.id)
+    prefetch_catalog(boot_file.file)
 
     data = await state.get_data()
     collage_msg_id = data.get("collage_msg_id")

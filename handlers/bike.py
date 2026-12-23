@@ -3,6 +3,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile
 
 import database as db
+from kie_ai import prefetch_catalog
 from config import is_admin
 from collage import get_or_build_brand_collage
 from keyboards import (
@@ -136,6 +137,7 @@ async def on_bike_color(query: CallbackQuery, callback_data: BikeColorCallback, 
 
     await query.answer()
     await db.update_user_bike_file(query.from_user.id, bike_file.id)
+    prefetch_catalog(bike_file.file)
 
     data = await state.get_data()
     onboarding = data.get("onboarding", False)
