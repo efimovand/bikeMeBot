@@ -1,3 +1,4 @@
+from config import settings
 import logging
 
 from aiogram import F, Router
@@ -55,6 +56,9 @@ def topup_keyboard() -> InlineKeyboardMarkup:
 
 async def show_topup_screen(target: Message | CallbackQuery) -> None:
     msg = target if isinstance(target, Message) else target.message
+    if settings.unlimited_demo:
+        await msg.answer("Примерки бесплатны. Пополнять баланс не нужно.")
+        return
     await msg.answer(
         "⭐️ <b>Выберите количество генераций:</b>",
         reply_markup=topup_keyboard(),
@@ -68,6 +72,8 @@ async def show_topup_screen(target: Message | CallbackQuery) -> None:
 
 @router.callback_query(TopupCallback.filter())
 async def on_topup_package(query: CallbackQuery, callback_data: TopupCallback):
+    if settings.unlimited_demo:
+        return await query.answer("В демоверсии примерки бесплатны.", show_alert=True)
     await query.answer()
     gens = callback_data.generations
     stars = callback_data.stars
@@ -93,6 +99,8 @@ async def on_topup_package(query: CallbackQuery, callback_data: TopupCallback):
 
 @router.pre_checkout_query()
 async def on_pre_checkout(pre_checkout: PreCheckoutQuery):
+    if settings.unlimited_demo:
+        return await pre_checkout.answer(ok=False, error_message="В демоверсии примерки бесплатны.")
     await pre_checkout.answer(ok=True)
 
 

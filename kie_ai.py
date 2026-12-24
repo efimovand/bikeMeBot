@@ -422,6 +422,13 @@ async def generate_for_user(
     if on_stage:
         on_stage("Отправляем задание")
     task_id = await create_task(image_urls, prompt, api_key, aspect_ratio, resolution)
+    from database import remember_task
+    await remember_task(generation_id, task_id)
+    return await finish_task(generation_id, tg_id, task_id, api_key, on_stage)
+
+
+async def finish_task(generation_id, tg_id, task_id, api_key, on_stage=None):
+    user_dir = BASE_DIR / "users" / str(tg_id)
     if on_stage:
         on_stage("Ожидаем результат примерки")
     result_urls = await poll_until_done(task_id, api_key=api_key)

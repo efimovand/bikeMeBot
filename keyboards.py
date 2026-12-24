@@ -1,3 +1,4 @@
+from config import settings
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -185,10 +186,8 @@ def main_menu_keyboard(
     else:
         builder.button(text="🥾 Выбрать ботинки", callback_data=MenuCallback(action="boot"))
 
-    builder.button(
-        text="⭐️ Пополнить баланс",
-        callback_data=MenuCallback(action="topup")
-    )
+    if not settings.unlimited_demo:
+        builder.button(text="⭐️ Пополнить баланс", callback_data=MenuCallback(action="topup"))
 
     builder.button(
         text="📷 Изменить фото" if has_photos else "📷 Загрузить фото",
@@ -209,7 +208,7 @@ def main_menu_keyboard(
         2 if has_suit else 1,
         2 if has_glove else 1,
         2 if has_boot else 1,
-        1,  # пополнить баланс
+        *([] if settings.unlimited_demo else [1]),
         1,  # фото
     ]
     if is_admin:

@@ -1,6 +1,7 @@
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import Message
 from models import User
+from config import settings
 from database import photoset_is_complete
 
 
@@ -72,6 +73,8 @@ def config_text(user: User) -> str:
         boot_line = "🥾 <b>Ботинки:</b> <i>не выбраны</i>"
 
     balance_line = f"⭐️ <b>Баланс:</b> {user.balance}" if user.balance > 0 else ""
+    if settings.unlimited_demo:
+        balance_line = "⭐️ <b>Примерки без ограничений</b>"
 
     if photoset_is_complete(user.photoset):
         if user.tg_id in _photos_just_updated:

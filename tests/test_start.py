@@ -93,3 +93,29 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                         await client.make_request(None, method)
                 self.assertEqual(send.await_count, expected)
                 self.assertEqual(client.use_alternate, expected == 2)
+
+
+class UnlimitedRecovery(unittest.IsolatedAsyncioTestCase):
+    async def test_resume_without_new_task_or_charge(self):
+        from handlers import generate
+        from config import settings
+        bot = AsyncMock()
+        with patch.object(settings, "unlimited_demo", True), patch(
+            "kie_ai.finish_task", AsyncMock(return_value=Path("result.jpg"))
+        ) as finish, patch("kie_ai.create_task", AsyncMock()) as create, patch.object(
+            start.db, "decrement_balance", AsyncMock()
+        ) as charge, patch.object(start.db, "update_generation_status", AsyncMock()) as status:
+            await generate.recover_generation(bot, (12, 123, "existing", "test"))
+            finish.assert_awaited_once_with(12, 123, "existing", "test")
+            bot.send_photo.assert_awaited_once()
+            status.assert_awaited_once_with(12, "success")
+            create.assert_not_awaited()
+            charge.assert_not_awaited()
+
+    async def test_unlimited_blocks_old_checkout(self):
+        from handlers import payment
+        from config import settings
+        with patch.object(settings, "unlimited_demo", True):
+            query = AsyncMock()
+            await payment.on_pre_checkout(query)
+            self.assertFalse(query.answer.await_args.kwargs["ok"])

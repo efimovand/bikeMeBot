@@ -65,6 +65,7 @@ def is_admin(tg_id: int) -> bool:
 
 
 class Settings(BaseSettings):
+    unlimited_demo: bool = False
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",
         env_file_encoding="utf-8",

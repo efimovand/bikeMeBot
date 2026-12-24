@@ -50,11 +50,8 @@ class BotSession(AiohttpSession):
 
 
 async def main():
-    # Cleanup осиротевших pending генераций (если бот падал во время генерации).
     import database as db
-    reset_count = await db.reset_pending_generations()
-    if reset_count:
-        logging.info("Reset %d pending generation(s) to failed on startup", reset_count)
+    pending = await db.pending_tasks()
 
     session = BotSession(
         proxy=settings.proxy_tg_url or None, backup=settings.proxy_tg_backup_url, timeout=10,
@@ -75,10 +72,17 @@ async def main():
     dp.include_router(payment.router)
     dp.include_router(admin.router)
 
+    recovering = []
+    for row in pending:
+        generate._active_generations.add(row[1])
+        recovering.append(asyncio.create_task(generate.recover_generation(bot, row)))
     logging.info("Bot started")
     try:
         await dp.start_polling(bot, polling_timeout=5, allowed_updates=dp.resolve_used_update_types())
     finally:
+        for task in recovering:
+            task.cancel()
+        await asyncio.gather(*recovering, return_exceptions=True)
         # Закрываем переиспользуемый HTTP-клиент для kie.ai.
         from kie_ai import close_http_session
         await close_http_session()

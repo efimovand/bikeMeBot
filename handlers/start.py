@@ -70,9 +70,11 @@ async def send_main_menu(message_or_query, user, state: FSMContext):
     if user.signup_step == "notice" and await db.advance_signup(tg_id, "notice", "done"):
         try:
             await answer_target.answer(
-                f"🎉 Вы в списке приглашённых пользователей.\n"
-                f"На баланс начислено ⭐️ <b>{db.SIGNUP_TOTAL}</b> генераций.\n"
-                f"Приятного использования!",
+                ("🎉 В демоверсии можно примерять экипировку без ограничений."
+                 if settings.unlimited_demo else
+                 f"🎉 Вы в списке приглашённых пользователей.\n"
+                 f"На баланс начислено ⭐️ <b>{db.SIGNUP_TOTAL}</b> генераций.\n"
+                 "Приятного использования!"),
                 parse_mode="HTML",
             )
         except TelegramAPIError:

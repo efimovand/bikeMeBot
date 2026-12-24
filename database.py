@@ -756,16 +756,25 @@ async def update_generation_status(generation_id: int, status: str) -> None:
         )
 
 
-async def reset_pending_generations() -> int:
-    """На старте бота: помечает все pending генерации как failed.
-    Возвращает количество затронутых строк."""
+async def remember_task(generation_id, task_id):
     async with get_session() as session:
-        result = await session.execute(
-            update(Generation)
+        await session.execute(update(Generation).where(
+            Generation.id == generation_id
+        ).values(kie_task_id=task_id))
+
+
+async def pending_tasks():
+    async with get_session() as session:
+        await session.execute(update(Generation).where(
+            Generation.status == "pending", Generation.kie_task_id.is_(None)
+        ).values(status="failed", updated_date=func.now()))
+        rows = await session.execute(
+            select(Generation.id, User.tg_id, Generation.kie_task_id, Account.token)
+            .select_from(Generation).join(User, User.id == Generation.user_id)
+            .join(Account, Account.id == Generation.account_id)
             .where(Generation.status == "pending")
-            .values(status="failed", updated_date=func.now())
         )
-        return result.rowcount or 0
+        return rows.all()
 
 
 async def count_generations_for_user(user_id: int) -> int:

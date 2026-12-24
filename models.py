@@ -348,6 +348,7 @@ class UserPhotoset(Base):
 
 class Generation(Base):
     __tablename__ = "generation"
+    kie_task_id: Mapped[str | None] = mapped_column(String(160), nullable=True)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     created_date: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

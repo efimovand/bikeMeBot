@@ -131,7 +131,7 @@ async def run_generation(message_or_query, tg_id: int):
             await message_or_query.message.answer(text)
         return
 
-    if user.balance <= 0:
+    if not settings.unlimited_demo and user.balance <= 0:
         from database import get_catalog_counts
         counts = await get_catalog_counts()
 
@@ -190,7 +190,8 @@ async def run_generation(message_or_query, tg_id: int):
                 for i, chunk in enumerate(chunks):
                     kb = generate_again_keyboard() if i == len(chunks) - 1 else None
                     await target.answer(f"<code>{' '.join(chunk)}</code>", parse_mode="HTML", reply_markup=kb)
-            await db.decrement_balance(tg_id)
+            if not settings.unlimited_demo:
+                await db.decrement_balance(tg_id)
 
         else:
             stage = "Загружаем фотографии"
@@ -259,7 +260,8 @@ async def run_generation(message_or_query, tg_id: int):
                         stop_event.set()
                         loader_task.cancel()
                         await db.update_generation_status(generation.id, "success")
-                        await db.decrement_balance(tg_id)
+                        if not settings.unlimited_demo:
+                            await db.decrement_balance(tg_id)
                         try:
                             await waiting_msg.delete(request_timeout=4)
                         except Exception:
@@ -350,3 +352,21 @@ async def on_no_balance_topup(query: CallbackQuery, state: FSMContext):
 async def on_no_balance_cancel(query: CallbackQuery, state: FSMContext):
     await query.answer()
     await safe_delete(query.message)
+
+
+async def recover_generation(bot, row):
+    from kie_ai import finish_task
+    generation_id, tg_id, task_id, token = row
+    try:
+        path = await finish_task(generation_id, tg_id, task_id, token)
+        await bot.send_photo(tg_id, FSInputFile(path), caption="🏍 Готово!",
+                             reply_markup=generate_again_keyboard(), request_timeout=60)
+    except Exception as exc:
+        logger.error("Recovery #%s failed: %s", generation_id, type(exc).__name__)
+        await db.update_generation_status(generation_id, "failed")
+    else:
+        await db.update_generation_status(generation_id, "success")
+        if not settings.unlimited_demo:
+            await db.decrement_balance(tg_id)
+    finally:
+        _active_generations.discard(tg_id)
